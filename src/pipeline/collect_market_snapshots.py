@@ -9,6 +9,8 @@
 # ──────────────────────────────────────────────────────────────────────────────
 import os
 import sys
+import glob                               ## Bug #1 fix (1B): find leftover *.csv.tmp files
+import fcntl                              ## Bug #1 fix (1B): OS-level file lock — one pipeline run at a time
 import subprocess
 import logging
 from datetime import datetime             ## snapshot_time uses datetime.now()
@@ -57,12 +59,25 @@ class MarketSnapshotCollector:
     ## Sep 2026: add_metadata() moved to pipeline_utils — import at top of file
 
     def save_dataframe(self, df: pd.DataFrame, path: str) -> None:
-        ## Save DataFrame to CSV; log success or failure with shape
+        ## Save DataFrame to CSV atomically; log success or failure with shape
+        ## Bug #1 fix: write to a temp file, force it to disk, then rename into place
+        ## rename (os.replace) is all-or-nothing — a file with the real name is always complete
+        ## if the run is interrupted mid-write, only a .tmp file is left, which the loader ignores
+        ## (build_database.py only picks up *.csv; "*.csv.tmp" does not match)
+        tmp_path = path + ".tmp"
         try:
-            df.to_csv(path, index=False)
+            with open(tmp_path, "w", newline="") as f:
+                df.to_csv(f, index=False)
+                f.flush()                    ## push Python's buffer to the operating system
+                os.fsync(f.fileno())         ## force the OS to write it to disk before renaming
+            os.replace(tmp_path, path)       ## atomic swap: temp file becomes the real file
             self.logger.info(f"Saved: {path} | shape={df.shape}")
         except Exception as e:
             self.logger.error(f"Failed to save {path}: {e}")
+            try:
+                os.remove(tmp_path)          ## clean up the partial temp file
+            except FileNotFoundError:
+                pass                         ## temp file was never created — nothing to clean up
 
     # ── COLLECTORS ────────────────────────────────────────────────────────────
 
@@ -178,8 +193,47 @@ class MarketSnapshotCollector:
         self.logger.info("Snapshot run complete.")
 
 
+## ── Run lock (Bug #1 fix, step 1B) ────────────────────────────────────────────
+## Only one pipeline run at a time: LaunchAgent, Refresh Data button, or terminal.
+## The OS releases the lock automatically when the process ends — even on crash or kill -9 —
+## so a stale lock can never block future runs.
+
+LOCK_PATH = os.path.join(MarketSnapshotCollector._BASE, "data", "raw", ".collector.lock")
+
+def acquire_run_lock():
+    ## Returns the open lock file if we got the lock, or None if another run holds it
+    os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
+    lock_file = open(LOCK_PATH, "a+")                         ## "a+" = don't wipe the holder's info if we fail
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)  ## exclusive + don't wait
+    except BlockingIOError:
+        lock_file.close()
+        return None                                           ## someone else is running
+    lock_file.seek(0)
+    lock_file.truncate()                                      ## we hold it — record who we are
+    lock_file.write(f"pid={os.getpid()} started={datetime.now().isoformat()}\n")
+    lock_file.flush()
+    return lock_file                                          ## caller keeps this open for the whole run
+
+def remove_orphan_tmp_files(logger):
+    ## Delete *.csv.tmp files left by a run that was force-killed mid-save (see save_dataframe)
+    ## Safe only while holding the run lock: no other run can be writing a .tmp right now
+    raw_dir   = os.path.join(MarketSnapshotCollector._BASE, "data", "raw")
+    leftovers = glob.glob(os.path.join(raw_dir, "*", "*.csv.tmp"))
+    for path in leftovers:
+        os.remove(path)
+    if leftovers:
+        logger.warning(f"Removed {len(leftovers)} leftover .tmp file(s) from an interrupted run")
+
+
 if __name__ == "__main__":
     pipeline_logger = setup_logger("pipeline")  ## Sep 2026: moved to pipeline_utils — was 5 lines of boilerplate inline
+
+    run_lock = acquire_run_lock()                ## Bug #1 fix (1B): held until the process exits
+    if run_lock is None:
+        pipeline_logger.warning("Another pipeline run is already in progress — skipping this run.")
+        sys.exit(75)                             ## 75 = "temporary failure, try again later" (not 0, so Refresh Data doesn't report success)
+    remove_orphan_tmp_files(pipeline_logger)     ## Bug #1 fix (1B): tidy up after any force-killed run
 
     for ticker in TICKERS:
         collector = MarketSnapshotCollector(ticker=ticker)

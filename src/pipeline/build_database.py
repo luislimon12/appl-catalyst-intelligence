@@ -7,6 +7,7 @@
 # Session 3 (Jun 2026): No changes — called automatically by collect_market_snapshots.py
 # ──────────────────────────────────────────────────────────────────────────────
 import os
+import sys                                ## Bug #2 fix: skipped-file warnings go to stderr (launchagent_error.log)
 import glob
 import duckdb
 
@@ -89,20 +90,29 @@ class DatabaseBuilder:
 
         print(f"Found {len(price_files)} price file(s).")
 
+        skipped = []                                   ## Bug #2 fix: files that could not be loaded this run
         for file_path in price_files:
             if self.is_file_loaded("bronze_price_raw", file_path):
-                print(f"Skipping already loaded price file: {file_path}")
-                continue
+                continue                               ## already loaded — no per-file line (was 800+ lines per run)
 
-            print(f"Loading price file: {file_path}")
+            try:
+                self.con.execute(f"""
+                    INSERT INTO bronze_price_raw
+                    SELECT *,
+                           '{file_path}' AS _source_file
+                    FROM read_csv_auto('{file_path}', header=True)
+                """)
+                print(f"Loaded price file: {file_path}")
+            except duckdb.Error as e:
+                ## Bug #2 fix: one unreadable file no longer stops the whole load
+                ## a failed INSERT adds zero rows (DuckDB rolls the statement back), so nothing is half-loaded
+                ## the file is NOT marked as loaded, so it is retried next run (e.g. after being repaired)
+                print(f"⚠️ SKIPPED bad price file: {file_path} — {e}", file=sys.stderr, flush=True)
+                skipped.append(file_path)
 
-            self.con.execute(f"""
-                INSERT INTO bronze_price_raw
-                SELECT *,
-                       '{file_path}' AS _source_file
-                FROM read_csv_auto('{file_path}', header=True)
-            """)
-
+        if skipped:
+            print(f"⚠️ {len(skipped)} price file(s) skipped — repair or move them: {skipped}",
+                  file=sys.stderr, flush=True)
         print("✅ Price ingestion complete")
 
     def check_bronze_price(self):
@@ -139,32 +149,41 @@ class DatabaseBuilder:
 
         print(f"Found {len(option_files)} options file(s).")
 
+        skipped = []                                   ## Bug #2 fix: files that could not be loaded this run
         for file_path in option_files:
             if self.is_file_loaded("bronze_options_raw", file_path):
-                print(f"Skipping already loaded options file: {file_path}")
-                continue
+                continue                               ## already loaded — no per-file line (was 800+ lines per run)
 
-            print(f"Loading options file: {file_path}")
+            try:
+                self.con.execute(f"""
+                    INSERT INTO bronze_options_raw
+                    SELECT
+                        contractSymbol, expiry, option_type, strike,
+                        bid, ask, lastPrice, volume, openInterest,
+                        impliedVolatility, delta, gamma, theta, vega,
+                        -- inTheMoney arrives as 'True'/'False' OR '1.0'/'0.0' depending on pandas version
+                        -- types={{'inTheMoney':'VARCHAR'}} forces DuckDB to read it as a string first
+                        -- CASE then normalises both formats into a proper BOOLEAN
+                        CASE
+                            WHEN LOWER(inTheMoney) IN ('true',  '1', '1.0') THEN TRUE
+                            WHEN LOWER(inTheMoney) IN ('false', '0', '0.0') THEN FALSE
+                            ELSE NULL
+                        END AS inTheMoney,
+                        snapshot_time, snapshot_str, ticker,
+                        '{file_path}' AS _source_file
+                    FROM read_csv_auto('{file_path}', header=True, types={{'inTheMoney': 'VARCHAR'}})
+                """)
+                print(f"Loaded options file: {file_path}")
+            except duckdb.Error as e:
+                ## Bug #2 fix: one unreadable file no longer stops the whole load
+                ## a failed INSERT adds zero rows (DuckDB rolls the statement back), so nothing is half-loaded
+                ## the file is NOT marked as loaded, so it is retried next run (e.g. after being repaired)
+                print(f"⚠️ SKIPPED bad options file: {file_path} — {e}", file=sys.stderr, flush=True)
+                skipped.append(file_path)
 
-            self.con.execute(f"""
-                INSERT INTO bronze_options_raw
-                SELECT
-                    contractSymbol, expiry, option_type, strike,
-                    bid, ask, lastPrice, volume, openInterest,
-                    impliedVolatility, delta, gamma, theta, vega,
-                    -- inTheMoney arrives as 'True'/'False' OR '1.0'/'0.0' depending on pandas version
-                    -- types={{'inTheMoney':'VARCHAR'}} forces DuckDB to read it as a string first
-                    -- CASE then normalises both formats into a proper BOOLEAN
-                    CASE
-                        WHEN LOWER(inTheMoney) IN ('true',  '1', '1.0') THEN TRUE
-                        WHEN LOWER(inTheMoney) IN ('false', '0', '0.0') THEN FALSE
-                        ELSE NULL
-                    END AS inTheMoney,
-                    snapshot_time, snapshot_str, ticker,
-                    '{file_path}' AS _source_file
-                FROM read_csv_auto('{file_path}', header=True, types={{'inTheMoney': 'VARCHAR'}})
-            """)
-
+        if skipped:
+            print(f"⚠️ {len(skipped)} options file(s) skipped — repair or move them: {skipped}",
+                  file=sys.stderr, flush=True)
         print("✅ Options ingestion complete")
 
     def check_bronze_options(self):

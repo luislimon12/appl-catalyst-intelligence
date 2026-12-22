@@ -474,10 +474,19 @@ try:
     con.execute("""
     CREATE OR REPLACE TABLE gold_greeks_exposure AS
 
+    -- Step 1: latest closing price per ticker — one row each (e.g. AAPL $340, INTC $107)
+    -- used as spot in the GEX formula instead of strike
+    WITH latest_spot AS (
+        SELECT ticker, Close AS spot
+        FROM silver_price_daily
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY Date DESC) = 1
+    )
+
     SELECT
-        ticker,
+        o.ticker,
         expiry,
         strike,
+        s.spot,                -- Step 5: underlying price used in the GEX formula — one value per ticker
 
         -- raw delta: sum of (delta * OI) per side and net
         ROUND(SUM(CASE WHEN option_type = 'call' THEN delta * openInterest ELSE 0 END), 4)  AS call_delta,
@@ -497,25 +506,29 @@ try:
         ROUND(SUM(CASE WHEN option_type = 'put'  THEN delta * openInterest * strike * 100 ELSE 0 END), 2)  AS put_delta_notional,
         ROUND(SUM(delta * openInterest * strike * 100), 2)                                                  AS net_delta_notional,
 
-        -- notional gamma (dollar gamma per 1% move): gamma * OI * strike^2 * 0.01 * 100 shares
-        -- strike^2 * 0.01 * 100 = strike^2 because 0.01 * 100 = 1
-        -- this gives: dollar delta change if underlying moves 1% (strike * 0.01 dollars)
+        -- notional gamma (dollar gamma per 1% move): gamma * OI * spot^2 * 0.01 * 100 shares
+        -- Step 3: uses spot (underlying price from latest_spot), not strike — GEX measures
+        -- how many dollars of stock dealers must trade to re-hedge if the STOCK moves 1%
+        -- spot * 0.01 = size of a 1% move in dollars; the second spot converts shares → dollars
         -- put GEX is flipped negative — dealers are net short gamma on puts
-        ROUND(SUM(CASE WHEN option_type = 'call' THEN  gamma * openInterest * strike * strike * 0.01 * 100 ELSE 0 END), 2)  AS call_gamma_notional,
-        ROUND(SUM(CASE WHEN option_type = 'put'  THEN  gamma * openInterest * strike * strike * 0.01 * 100 ELSE 0 END), 2)  AS put_gamma_notional,
-        ROUND(SUM(CASE WHEN option_type = 'call' THEN  gamma * openInterest * strike * strike * 0.01 * 100   -- calls add positive GEX
-                       WHEN option_type = 'put'  THEN -gamma * openInterest * strike * strike * 0.01 * 100   -- puts subtract (flip sign)
+        ROUND(SUM(CASE WHEN option_type = 'call' THEN  gamma * openInterest * s.spot * s.spot * 0.01 * 100 ELSE 0 END), 2)  AS call_gamma_notional,
+        ROUND(SUM(CASE WHEN option_type = 'put'  THEN  gamma * openInterest * s.spot * s.spot * 0.01 * 100 ELSE 0 END), 2)  AS put_gamma_notional,
+        ROUND(SUM(CASE WHEN option_type = 'call' THEN  gamma * openInterest * s.spot * s.spot * 0.01 * 100   -- calls add positive GEX
+                       WHEN option_type = 'put'  THEN -gamma * openInterest * s.spot * s.spot * 0.01 * 100   -- puts subtract (flip sign)
                   END), 2)                                                                                    AS net_gamma_notional,
 
         MAX(snapshot_time)  AS snapshot_time,
         MAX(snapshot_str)   AS snapshot_str
 
-    FROM silver_options_latest
+    FROM silver_options_latest o
+    -- Step 2: attach each option's underlying spot price by matching on ticker
+    -- LEFT JOIN keeps every option row; latest_spot has one row per ticker so no duplicates
+    LEFT JOIN latest_spot s ON s.ticker = o.ticker
     WHERE delta IS NOT NULL
       AND gamma IS NOT NULL
       AND openInterest IS NOT NULL
-    GROUP BY ticker, expiry, strike
-    ORDER BY ticker, expiry, strike
+    GROUP BY o.ticker, expiry, strike, s.spot   -- s.spot required because it's selected; constant per ticker so no new groups
+    ORDER BY o.ticker, expiry, strike
     """)
 
     gex_count        = con.execute("SELECT COUNT(*) FROM gold_greeks_exposure").fetchone()[0]

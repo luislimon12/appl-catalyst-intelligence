@@ -225,6 +225,9 @@ __marimo__/
 data/raw/price/*.csv
 data/raw/options/*.csv
 
+# Pipeline run lock — created while collect_market_snapshots.py runs (Bug #1 fix, step 1B)
+data/raw/.collector.lock
+
 # macOS
 .DS_Store
 com.catalyst.snapshot.plist
