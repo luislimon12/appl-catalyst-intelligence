@@ -419,32 +419,14 @@ try:
     ),
 
     prev_iv_cte AS (
-        -- Sep 2026: average call IV from the second most recent market-hours snapshot
-        -- used by dashboard to show IV change vs previous snapshot without a heavy Bronze scan
-        -- moved here from app.py so dashboard just reads pre-computed Gold value
-        SELECT
-            ticker,
-            AVG(impliedVolatility) AS prev_iv
-        FROM bronze_options_raw
-        WHERE option_type = 'call'
-          AND impliedVolatility > 0.01
-          AND HOUR(snapshot_time) BETWEEN 9 AND 23
-          AND snapshot_str IN (
-              -- rank all market-hours snapshots newest to oldest, pick rank 2 (previous)
-              SELECT snapshot_str
-              FROM (
-                  SELECT ticker, snapshot_str,
-                         ROW_NUMBER() OVER (
-                             PARTITION BY ticker
-                             ORDER BY MAX(snapshot_time) DESC
-                         ) AS rn
-                  FROM bronze_options_raw
-                  WHERE HOUR(snapshot_time) BETWEEN 9 AND 23
-                  GROUP BY ticker, snapshot_str
-              )
-              WHERE rn = 2          -- rn=1 is latest, rn=2 is the one before it
-          )
-        GROUP BY ticker
+        -- previous run's IV, taken from the same list as iv_current so the two are comparable
+        -- rows are numbered newest first: 1 = current run, 2 = the run before it
+        SELECT ticker, atm_iv AS prev_iv
+        FROM atm_iv_per_snapshot
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY ticker
+            ORDER BY snapshot_time DESC
+        ) = 2
     )
 
     SELECT
