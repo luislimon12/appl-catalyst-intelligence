@@ -172,6 +172,33 @@ try:
 
     print("silver_options_latest validation passed")
 
+
+    con.execute("""
+    CREATE OR REPLACE TABLE silver_options_current AS
+    with latest_run AS (
+        SELECT ticker,MAX(snapshot_str) as latest_snapshot_str
+        FROM silver_options_latest
+        GROUP BY ticker
+    )
+    SELECT o.*
+    FROM silver_options_latest o
+    JOIN latest_run l
+    ON l.ticker= o.ticker 
+    AND l.latest_snapshot_str= o.snapshot_str"""
+                )
+
+    current_count=con.execute("SELECT COUNT(*) FROM silver_options_current").fetchone()[0]
+    current_tickers=con.execute("SELECT COUNT(DISTINCT ticker) FROM silver_options_current").fetchone()[0]
+    all_tickers=con.execute("SELECT COUNT(DISTINCT ticker) FROM silver_options_latest").fetchone()[0]
+    current_expired=con.execute("SELECT COUNT(*) FROM silver_options_current WHERE expiry < CURRENT_DATE").fetchone()[0]
+    assert current_count   >= 1,           "No rows in silver_options_current"
+    assert current_tickers == all_tickers, "A ticker is missing from silver_options_current"
+    if current_expired > 0:
+        print(f"WARNING: {current_expired} expired contracts in the latest run — check collector")
+
+    print("silver_options_current validation passed")
+
+
     ## ── GOLD: LATEST SNAPSHOT ────────────────────────────────────────────────
 
     con.execute("""
@@ -198,7 +225,7 @@ try:
         p.Close             AS price_close,
         p.HV_20,
         p.HV_252
-    FROM silver_options_latest o
+    FROM silver_options_current o
     LEFT JOIN silver_price_daily p
            ON p.ticker = o.ticker
           AND p.Date   = (
@@ -214,10 +241,10 @@ try:
     print("gold_latest_snapshot_rows:", gold_count)
     print("gold_distinct_contracts:",   gold_contracts)
 
-    assert gold_count     == options_count, \
-        f"Gold row count ({gold_count}) does not match silver_options_latest ({options_count})"
-    assert gold_contracts == options_count, \
-        f"Gold distinct contracts ({gold_contracts}) does not match silver_options_latest ({options_count})"
+    assert gold_count     == current_count, \
+        f"Gold row count ({gold_count}) does not match silver_options_current ({current_count})"
+    assert gold_contracts == current_count, \
+        f"Gold distinct contracts ({gold_contracts}) does not match silver_options_current ({current_count})"
 
     print("gold_latest_snapshot validation passed")
 
@@ -246,7 +273,7 @@ try:
             4)                                                                  AS pcr_oi,
             MAX(snapshot_time)                                                  AS snapshot_time,
             MAX(snapshot_str)                                                   AS snapshot_str
-        FROM silver_options_latest
+        FROM silver_options_current
         GROUP BY ticker, expiry
     ),
 
@@ -520,7 +547,7 @@ try:
         MAX(snapshot_time)  AS snapshot_time,
         MAX(snapshot_str)   AS snapshot_str
 
-    FROM silver_options_latest o
+    FROM silver_options_current o
     -- Step 2: attach each option's underlying spot price by matching on ticker
     -- LEFT JOIN keeps every option row; latest_spot has one row per ticker so no duplicates
     LEFT JOIN latest_spot s ON s.ticker = o.ticker
