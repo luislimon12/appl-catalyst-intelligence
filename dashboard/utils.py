@@ -6,14 +6,17 @@
 
 import subprocess  ## Jun 22 2026: needed to launch pipeline script as a child process
 import sys          ## Jun 22 2026: gives us the current Python interpreter path
+import threading    ## one database query at a time (see db_gate)
 import time
 from datetime import datetime
 from pathlib import Path
 
-import duckdb
 import pandas
 import plotly.graph_objects as go
 import streamlit as st
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "src" / "pipeline"))  ## so db_connect can be shared with the pipeline
+from db_connect import connect_with_retry
 
 # ── Config ────────────────────────────────────────────────────────────────────
 # DB_PATH resolves relative to this file — works regardless of where streamlit is called from
@@ -56,19 +59,17 @@ DARK_THEME_CSS = """
 """
 
 # ── DB connection ─────────────────────────────────────────────────────────────
-@st.cache_resource
-def get_connection():
-    # cache_resource keeps one connection alive for the whole session
-    # Sep 2026: removed read_only=True — manual H/L form needs write access from same process
-    # DuckDB raises "different configuration" error if a read-write connect is attempted
-    # while a read_only=True connection is already open in the same process
-    return duckdb.connect(str(DB_PATH))
+db_gate = threading.Lock()  ## visitors take turns — opening and closing at the same moment makes DuckDB fail
 
 def query(sql: str, params=None) -> pandas.DataFrame:
-    con = get_connection()
-    if params:
-        return con.execute(sql, params).df()
-    return con.execute(sql).df()
+    ## Open, read, close every time. Keeping the connection open blocked the scheduled
+    ## pipeline runs from saving (DuckDB allows one program at a time).
+    with db_gate:
+        con = connect_with_retry(DB_PATH)
+        try:
+            return con.execute(sql, params or []).df()
+        finally:
+            con.close()  ## always release the file, even if the query fails
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 def format_expiry(expiry: str) -> str:
@@ -200,7 +201,7 @@ def render_sidebar(page_title: str):
 
                 if result.returncode == 0:  ## 0 = success (Unix convention)
                     st.success("✅ Data refreshed!")
-                    st.rerun()  ## reload page — get_connection() will re-cache a fresh connection
+                    st.rerun()  ## reload page so it shows the new data
                 else:
                     ## Show full stdout + stderr so we can see exactly what failed
                     full_output = (result.stdout + "\n" + result.stderr).strip()

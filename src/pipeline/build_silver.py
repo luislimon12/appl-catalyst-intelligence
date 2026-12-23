@@ -1,10 +1,11 @@
-import duckdb
 from pathlib import Path
+
+from db_connect import connect_with_retry
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DB_PATH      = PROJECT_ROOT / "appl_catalyst.duckdb"
 
-con = duckdb.connect(str(DB_PATH))
+con = connect_with_retry(DB_PATH)
 
 try:
 

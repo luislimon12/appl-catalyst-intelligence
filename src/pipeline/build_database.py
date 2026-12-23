@@ -11,12 +11,14 @@ import sys                                ## Bug #2 fix: skipped-file warnings g
 import glob
 import duckdb
 
+from db_connect import connect_with_retry
+
 
 class DatabaseBuilder:
     def __init__(self, db_path="appl_catalyst.duckdb", data_dir="data/raw"):
         self.db_path = db_path
         self.data_dir = data_dir
-        self.con = duckdb.connect(db_path)
+        self.con = connect_with_retry(db_path)
 
     def create_schema(self):
         """Create Bronze layer tables only (Step 1)."""
