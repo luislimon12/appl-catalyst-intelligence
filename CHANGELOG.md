@@ -4,6 +4,59 @@ All significant changes documented in reverse chronological order.
 
 ---
 
+## [1.0.3] — Session 12 · December 2026
+
+### Bug fix — damaged CSVs and overlapping runs (`e16b76b`)
+
+* `collect_market_snapshots.py` — CSVs are written to a `.tmp` file and then renamed, so a crash can no longer leave a half-written file.
+* `collect_market_snapshots.py` — run lock (`data/raw/.collector.lock`) allows one pipeline run at a time. A second run exits with code 75. Leftover `.tmp` files are removed at the start of a run.
+* `build_database.py` — a CSV that cannot be read is logged to stderr and skipped instead of stopping the whole load. It is tried again on the next run.
+
+### Bug fix — GEX used strike instead of stock price (`e16b76b`)
+
+* `build_silver.py` — dollar gamma is now `gamma × OI × spot² × 0.01 × 100`, using the latest close per ticker. It was `strike²`. Added a `spot` column to `gold_greeks_exposure`.
+
+### Bug fix — 503 errors on first page load (`e16b76b`)
+
+* `nginx.conf` — `/static/` is no longer rate limited. A first visit loads about 35 JS files, and about 13 were rejected with a 503, which broke the IV Stats cards.
+
+### Bug fix — expired contracts counted in dashboard totals (`75d875c`)
+
+* `build_silver.py` — new table `silver_options_current` holds only the contracts in each ticker's newest run. `gold_latest_snapshot`, `gold_pcr` and `gold_greeks_exposure` now read from it. `silver_options_latest` still keeps every contract for history.
+* Result on the Dec 22 4:15 PM run: 4,387 current contracts and 0 expired, out of 23,829 in history.
+
+### Bug fix — previous IV not comparable with current IV (`1eec51a`)
+
+* `build_silver.py` — `prev_iv` averaged all calls at every strike, while `iv_current` averages calls and puts within 5% of the stock price. Both now come from `atm_iv_per_snapshot`, one run apart. AAPL's change on Dec 22 went from −38.6 to −3.6 points.
+
+### Bug fix — wrong Prev Close, Open and Close in Contract Tracker (`b89ae63`)
+
+* `3_Contract_Tracker.py` → `get_prev_close()` — uses the day before the one on the cards instead of `CURRENT_DATE`, which compared a day with itself on weekends and evenings.
+* `3_Contract_Tracker.py` — AM/PM cutoff moved from hour 17 to hour 16, which works for both Mac (EST) and droplet (UTC) timestamps. Daily prices and the IV band ignore runs before hour 9.
+* `3_Contract_Tracker.py` → `get_ohlc_history()` — uses the first morning price and last afternoon price (`ARG_MIN` / `ARG_MAX`) instead of the highest price in each half of the day.
+
+### Bug fix — dashboard blocked scheduled runs from saving (`9f479f1`)
+
+Root cause: the dashboard opened DuckDB once and never closed it. DuckDB allows one program at a time, so cron runs on the droplet saved their CSVs but could not update the database until someone pressed Refresh Data.
+
+* `dashboard/utils.py` → `query()` — opens, reads and closes for every query. A lock makes visitors take turns.
+* `db_connect.py` — new helper that waits up to 30 seconds when the database is busy. Used by the dashboard, `build_database.py` and `build_silver.py`.
+
+### Bug fix — watchlist and raw CSVs lost on container rebuild (`fb62629`)
+
+* `docker-compose.yml` — `watchlist.json` is now mounted at `/app/dashboard/watchlist.json`, where the dashboard reads it. It was mounted at `/app/watchlist.json`, so pins were saved inside the container.
+* `docker-compose.yml` — added `./data:/app/data` so collected CSVs stay on the host.
+
+**Droplet steps required when deploying:**
+
+1. Before rebuilding, copy `/app/data` and `/app/dashboard/watchlist.json` out of the container. Both exist only inside it.
+2. Rebuild the Streamlit image and restart nginx.
+3. Run `build_database.py` and `build_silver.py` to load missed CSVs and rebuild the Silver and Gold tables.
+
+**Known issue:** the droplet crontab is in UTC and set for summer time, so in winter runs happen at 8:50 AM and 3:00 PM New York time.
+
+---
+
 ## [1.0.2] — Session 11 · October 2026
 
 ### Data — 10-year AAPL historical price ingested
