@@ -18,7 +18,11 @@ services:
 
       ## Mount watchlist.json — dashboard reads and writes to this file
       ## No :ro so the container can save pinned contracts across sessions
-      - ./watchlist.json:/app/watchlist.json
+      ## Must be /app/dashboard/ — that is where 3_Contract_Tracker.py looks for it
+      - ./watchlist.json:/app/dashboard/watchlist.json
+
+      ## Keep collected raw CSVs on the host so a rebuild does not delete them
+      - ./data:/app/data
 
     expose:
       - "8501"                     ## internal port — only reachable by other containers
