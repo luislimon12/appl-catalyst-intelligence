@@ -220,17 +220,18 @@ def get_contract_highlow(symbol: str) -> dict:
 @st.cache_data(ttl=60)
 def get_iv_band(symbol: str) -> pandas.DataFrame:
     ## Returns one row per trading day with AM and PM implied volatility
-    ## am_iv = 9:35 snapshot (HOUR < 17 UTC), pm_iv = 4:15 snapshot (HOUR >= 17 UTC)
+    ## am_iv = 9:35 snapshot (HOUR < 16), pm_iv = 4:15 snapshot (HOUR >= 16) — works for Mac (EST) and server (UTC) times
     ## Band = range between am_iv and pm_iv — shows whether IV expanded or crushed during session
     ## impliedVolatility > 0.05 floor removes garbage pre-market prints
     return query("""
         SELECT
             DATE(snapshot_time)                                                  AS date,
-            MAX(CASE WHEN HOUR(snapshot_time) < 17 THEN impliedVolatility END)  AS iv_am,
-            MAX(CASE WHEN HOUR(snapshot_time) >= 17 THEN impliedVolatility END) AS iv_pm
+            MAX(CASE WHEN HOUR(snapshot_time) < 16 THEN impliedVolatility END)  AS iv_am,
+            MAX(CASE WHEN HOUR(snapshot_time) >= 16 THEN impliedVolatility END) AS iv_pm
         FROM bronze_options_raw
         WHERE contractSymbol = ?
           AND impliedVolatility > 0.05
+          AND HOUR(snapshot_time) >= 9   -- ignore night-time runs
         GROUP BY DATE(snapshot_time)
         ORDER BY date
     """, [symbol])
@@ -247,10 +248,11 @@ def get_ohlc_history(symbol: str) -> pandas.DataFrame:
             -- Step 1: collapse 2 Bronze rows per day into 1 row with open + close columns
             SELECT
                 DATE(snapshot_time)                              AS date,
-                MAX(CASE WHEN HOUR(snapshot_time) < 17
-                    THEN lastPrice END)                          AS open,   -- 9:35 AM EST = hour 13 UTC
-                MAX(CASE WHEN HOUR(snapshot_time) >= 17
-                    THEN lastPrice END)                          AS close   -- 4:15 PM EST = hour 21 UTC
+                -- first morning run (hour 9 on Mac, 13-14 on server UTC) and last afternoon run (16 on Mac, 20-21 on server)
+                ARG_MIN(lastPrice, snapshot_time)
+                    FILTER (WHERE HOUR(snapshot_time) < 16)      AS open,
+                ARG_MAX(lastPrice, snapshot_time)
+                    FILTER (WHERE HOUR(snapshot_time) >= 16)     AS close
             FROM bronze_options_raw
             WHERE contractSymbol = ?
               AND lastPrice > 0
@@ -286,25 +288,12 @@ def get_ohlc_history(symbol: str) -> pandas.DataFrame:
 
 @st.cache_data(ttl=60)  ## cache 60s — prev close only changes when pipeline runs (9:35 AM / 4:15 PM)
 def get_prev_close(symbol: str) -> float | None:
-    ## Fetch yesterday's 4:15 PM snapshot price — the market's last settled price before today
-    ## This is the reference anchor for overnight gap (Open − Prev Close) and session return (Close − Prev Close)
-    ## "Yesterday" = the most recent trading day before today — skips weekends and holidays automatically
-    ## because we only have snapshots on days the pipeline ran (market days only)
-    df = query(
-        """
-        SELECT lastPrice
-        FROM bronze_options_raw
-        WHERE contractSymbol = ?
-          AND lastPrice > 0                        -- exclude zero prints
-          AND HOUR(snapshot_time) >= 17            -- PM snapshot only (4:15 PM EST = 21:15 UTC, hour >= 17 covers it)
-          AND DATE(snapshot_time) < CURRENT_DATE   -- strictly before today — excludes today's AM/PM snapshots
-        ORDER BY snapshot_time DESC                -- most recent first
-        LIMIT 1                                    -- only the single most recent prior PM snapshot
-        """, [symbol]
-    )
-    if df.empty:                                   ## no prior PM snapshot — first day of data
+    ## Close of the trading day before the one shown on the cards (day n-1)
+    ## Uses the same list as the cards, so it never depends on today's date
+    ohlc = get_ohlc_data(symbol)          ## one row per day, oldest first
+    if len(ohlc) < 2:                     ## no earlier day to compare with
         return None
-    return float(df.iloc[0]["lastPrice"])          ## return as plain float for arithmetic in metric cards
+    return float(ohlc.iloc[-2]["close"])  ## second from last = day n-1
 
 def get_today_ohlc(symbol: str) -> dict:
     ## reuse get_ohlc_data() which already builds open/high/low/close from AM+PM snapshots
@@ -353,6 +342,7 @@ def get_ohlc_data(symbol):
         SELECT snapshot_time::DATE AS trade_date, snapshot_time, lastPrice, openInterest
         FROM bronze_options_raw
         WHERE contractSymbol = ? AND lastPrice > 0 AND impliedVolatility > 0.01
+          AND HOUR(snapshot_time) >= 9   -- ignore night-time runs
         ORDER BY snapshot_time
         """, [symbol]
     )
@@ -360,8 +350,9 @@ def get_ohlc_data(symbol):
         return pandas.DataFrame(columns=["date","open","high","low","close","oi"])
 
     df["hour"]  = pandas.to_datetime(df["snapshot_time"]).dt.hour
-    morning     = df[df["hour"] < 17].groupby("trade_date")["lastPrice"].first()   ## Aug 2026: split at 17 UTC — 9:35 AM EST = 13 UTC (morning), 4:15 PM EST = 21 UTC (afternoon)
-    afternoon   = df[df["hour"] >= 17].groupby("trade_date")["lastPrice"].last()  ## was < 12 / >= 12 which assumed EST timestamps; droplet runs UTC so both snapshots fell into afternoon
+    ## split at 16 — 9:35 AM run is hour 9 on Mac, 13-14 on server (UTC); 4:15 PM run is hour 16 on Mac, 20-21 on server
+    morning     = df[df["hour"] < 16].groupby("trade_date")["lastPrice"].first()
+    afternoon   = df[df["hour"] >= 16].groupby("trade_date")["lastPrice"].last()
     oi_daily    = df.groupby("trade_date")["openInterest"].last()
 
     ohlc = pandas.DataFrame({"open": morning, "close": afternoon}).reindex(sorted(set(morning.index) | set(afternoon.index)))
