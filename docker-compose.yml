@@ -10,6 +10,8 @@ services:
     container_name: catalyst_dashboard
     restart: unless-stopped        ## auto-restart if container crashes or droplet reboots
                                    ## "unless-stopped" means it won't restart if you manually stop it
+    environment:
+      - TZ=America/New_York        ## use market time, not UTC — follows daylight saving by itself
     volumes:
       ## Mount the duckdb file from the host into the container at /app/appl_catalyst.duckdb
      
